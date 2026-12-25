@@ -1,0 +1,140 @@
+<script defer src="/static/app.js?v=2.0.0"></script>
+<main class="wrap">
+  <section class="intro">
+    <div>
+      <h1>音视频转写</h1>
+      <p>转写录音与视频，生成字幕，或为已有文稿匹配时间。</p>
+    </div>
+    <div class="engine">
+      <svg><use href="#ic-chip" /></svg>
+      <div>
+        <b>Cohere Transcribe 2</b>
+        <span id="device">本机推理</span>
+      </div>
+    </div>
+  </section>
+  <div id="notice" role="alert" hidden></div>
+  <div class="grid">
+    <section class="panel controls">
+      <h2>
+        <svg><use href="#ic-studio" /></svg>
+        输入文件
+      </h2>
+      <label class="upload" id="drop">
+        <input id="files" type="file" multiple accept="audio/*,video/*,.mkv,.ogg,.m4a,.flac,.webm" />
+        <svg
+          viewBox="0 0 32 32"
+          width="30"
+          height="30"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M16 20V4m-6 6 6-6 6 6M5 18v6a3 3 0 0 0 3 3h16a3 3 0 0 0 3-3v-6" />
+        </svg>
+        <strong>拖放文件或点击选择</strong>
+        <span>可多选 WAV、MP3、M4A、MP4 等文件</span>
+      </label>
+      <div class="queue" id="queue"></div>
+      <fieldset id="settings">
+        <legend>处理方式</legend>
+        <div class="modes">
+          <label>
+            <input name="mode" type="radio" value="verbatim" checked />
+            <span>原文转写</span>
+          </label>
+          <label>
+            <input name="mode" type="radio" value="clean" />
+            <span>精简转写</span>
+          </label>
+          <label>
+            <input name="mode" type="radio" value="align" />
+            <span>对齐文稿</span>
+          </label>
+        </div>
+        <p class="hint" id="explain">保留口头语和重复表达。</p>
+        <label>
+          音频语言
+          <select id="language">
+            <option value="auto">自动识别</option>
+          </select>
+        </label>
+        <label>
+          时间戳
+          <select id="timing">
+            <option value="sentence">按句对齐 · 可导出字幕</option>
+            <option value="both">按句和词对齐</option>
+            <option value="none">纯文本</option>
+          </select>
+        </label>
+        <label id="script" hidden>
+          已有文字稿
+          <textarea id="transcript" rows="6" placeholder="粘贴与整段音频对应的文字稿"></textarea>
+        </label>
+        <details id="terms">
+          <summary>专名与术语（可选）</summary>
+          <textarea aria-label="专名与术语" id="prompt" rows="3" placeholder="OpenAI, DeepMind, GPT"></textarea>
+          <p class="hint">用逗号分隔拼写，或用 原词=&gt;替换词。词表用于转写后的文字校正。</p>
+        </details>
+      </fieldset>
+      <button id="run" class="primary" disabled>开始转写</button>
+      <p class="hint" id="progress" role="status">请选择文件</p>
+    </section>
+    <section class="panel output">
+      <div class="bar">
+        <h2>
+          <svg><use href="#ic-text" /></svg>
+          转写结果
+        </h2>
+        <div class="actions">
+          <button id="copy" disabled>
+            <svg><use href="#ic-copy" /></svg>
+            <span>复制</span>
+          </button>
+          <label class="export">
+            <svg><use href="#ic-save" /></svg>
+            <select id="save" aria-label="导出结果" disabled>
+              <option value="">导出</option>
+              <option value="txt">TXT</option>
+              <option value="json">JSON</option>
+              <option value="srt">SRT</option>
+              <option value="vtt">VTT</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div id="player" hidden>
+        <strong id="title"></strong>
+        <div id="seek" hidden>
+          <canvas id="peaks" width="1500" height="128" aria-hidden="true"></canvas>
+          <input
+            type="range"
+            id="seekTo"
+            min="0"
+            max="1"
+            step="0.001"
+            value="0"
+            aria-label="在波形上定位音频"
+          />
+        </div>
+        <audio controls preload="metadata" id="audio"></audio>
+      </div>
+      <div id="meta" class="hint"></div>
+      <div id="tabs" hidden>
+        <button data-tab="text">正文</button>
+        <button data-tab="sentences">分句</button>
+        <button data-tab="words">词级时间</button>
+      </div>
+      <div id="warning" role="status" hidden></div>
+      <div id="empty">
+        <div id="wave" aria-hidden="true"><em></em></div>
+        <strong>等待音频</strong>
+        <p>选择文件开始转写，完成后可按时间戳回听。</p>
+      </div>
+      <div id="result" hidden></div>
+    </section>
+  </div>
+</main>

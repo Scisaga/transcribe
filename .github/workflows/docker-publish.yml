@@ -21,6 +21,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test API, MCP and transcript processing
+        run: |
+          python -m pip install -r requirements-api.txt
+          python -m unittest discover
+          docker compose config --quiet
+          for file in static/*.js; do node --check "$file"; done
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -41,6 +53,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
             type=ref,event=tag
+            type=semver,pattern={{version}}
             type=sha
 
       - name: Build (and push)

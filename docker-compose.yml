@@ -1,79 +1,56 @@
+name: transcribe
 services:
-  qwen3_asr:
+  transcribe:
+    image: ${TRANSCRIBE_IMAGE:-scisaga/transcribe:2.0.0}
     build:
       context: .
       args:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
-    container_name: qwen3_asr_openai
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-python:3.12.12-slim-bookworm}
+    container_name: transcribe
+    init: true
     restart: unless-stopped
+    stop_grace_period: 120s
     ports:
       - "12301:12301"
     environment:
-      # 模型升级/切换：改这里重启即可（0.6B更省，1.7B更强）
-      MODEL_ID: "Qwen/Qwen3-ASR-1.7B"
-      # 可选：锁定到某个 revision/commit（用于可复现）
-      # MODEL_REVISION: "main"
-
-      # 推理参数
-      DEVICE_MAP: "cuda:0"       # 多卡可写 "cuda:0" 或 "auto"
-      DTYPE: "bfloat16"          # cpu 用 float32
-      # 句子级时间戳：默认加载 Qwen3-ForcedAligner；设为空字符串可关闭
-      FORCED_ALIGNER_MODEL_ID: "Qwen/Qwen3-ForcedAligner-0.6B"
-      FORCED_ALIGNER_DEVICE_MAP: "cuda:0"
-      FORCED_ALIGNER_DTYPE: "bfloat16"
-      MAX_NEW_TOKENS: "2048"
-      MAX_BATCH: "1"             # 1.7B 模型/长音频更稳；显存充足可调大提升吞吐
-      MAX_CONCURRENT_TRANSCRIBE: "1" # 单个后端 worker 内的并发上限；多卡时每张卡 1 个 worker
-
-      # 长音频切片与拼接
-      CHUNK_SECONDS: "180"        # 每段时长（秒）
-      CHUNK_OVERLAP_SECONDS: "3"  # 段间重叠（秒）
-      CONTEXT_TAIL_CHARS: "200"   # 每段转写时追加上一段尾部上下文（字符数；0 关闭）
-
-      # 文本后处理（中文数值归一化）
-      # 二零二六年 -> 2026年；百分之五点五 -> 5.5%
-      NORMALIZE_ZH_NUMBERS: "1"
-
-      # MCP base64 输入上限（解码后字节数）
+      MODEL_ID: CohereLabs/cohere-transcribe-2.0
+      MODEL_REVISION: e7a14c47621a0b2f905fe22e42f601ac0e218201
+      DEVICE_MAP: cuda:0
+      DTYPE: float16
+      MAX_BATCH: "${MAX_BATCH:-8}"
+      MAX_CONCURRENT_TRANSCRIBE: "1"
+      NORMALIZE_ZH_NUMBERS: "${NORMALIZE_ZH_NUMBERS:-1}"
+      DEFAULT_FINANCE_PROMPT_PATH: /app/prompts/finance_terms.txt
       MCP_MAX_INPUT_BYTES: "33554432"
-
-      # HF 缓存目录（自动下载模型）
-      HF_HOME: "/models"
-
-      # 代理（可选）：用于容器内拉取 HuggingFace 模型/依赖
-      # 仅需设置 HTTP_PROXY；服务启动时会自动复用到 HTTPS_PROXY
+      MCP_ALLOWED_ORIGINS: "${MCP_ALLOWED_ORIGINS:-}"
+      MCP_LOOPBACK_GATEWAY: "${MCP_LOOPBACK_GATEWAY:-}"
+      HF_HOME: /models
+      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
       HTTP_PROXY: ${HTTP_PROXY:-}
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
-
-      # 服务端口（默认 12301）
       PORT: "12301"
-      # 多卡默认行为：
-      # - 当容器可见多张 GPU 且 AUTO_BACKEND_REPLICAS=1 时，
-      #   外层服务会按“每张卡 1 个 ASR worker”启动，并轮询分发请求
-      # - 如果只想保留单进程/单卡行为，可设置 AUTO_BACKEND_REPLICAS=0
-      # - worker 监听 127.0.0.1:${BACKEND_PORT}+N，不对外暴露
-      BACKEND_HOST: "127.0.0.1"
+      BACKEND_HOST: 127.0.0.1
       BACKEND_PORT: "8001"
       AUTO_BACKEND_REPLICAS: "1"
-      MAX_BACKEND_IN_FLIGHT_PER_REPLICA: "2" # 每个 GPU worker 最多保留 2 个进行中/排队请求
-      MAX_BACKEND_QUEUE_REQUESTS: "8" # 两张卡都满时，外层最多保留 8 个等待空位的请求
-      BACKEND_QUEUE_TIMEOUT_SECONDS: "30" # 等不到空位再返回 503，避免短暂拥塞直接失败
+      MAX_BACKEND_IN_FLIGHT_PER_REPLICA: "2"
+      MAX_BACKEND_QUEUE_REQUESTS: "8"
+      BACKEND_QUEUE_TIMEOUT_SECONDS: "30"
       BACKEND_QUEUE_POLL_INTERVAL_SECONDS: "0.25"
-
-      # 热重载保护（可选）
-      ADMIN_TOKEN: "change-me"
-    ulimits:
-      nofile:
-        soft: 65535
-        hard: 65535
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
     volumes:
       - ./models:/models
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:12301/health',timeout=5); exit(0 if json.load(r)['backend_ready'] else 1)"]
+      interval: 30s
+      start_interval: 5s
+      timeout: 8s
+      retries: 3
+      start_period: 3m
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              # 选卡：宿主机第 1 张卡写 "0"，第 2 张卡写 "1"
-              # 如果这里写 ["0","1"]，默认会在两张卡上各起 1 个 ASR worker 并支持并发转写
               device_ids: ["0"]
               capabilities: [gpu]

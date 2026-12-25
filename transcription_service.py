@@ -1,12 +1,9 @@
 import asyncio
 import base64
 import binascii
-import difflib
-import math
 import mimetypes
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,18 +14,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
 
-from text_normalize import normalize_zh_numbers
+from cohere_engine import (
+    LANGUAGES,
+    MODEL_COMMIT,
+    MODEL_NAME,
+    CohereEngine,
+    language_code,
+)
+from transcript import format_result, glossary
 
-MODEL_ID = os.getenv("MODEL_ID", "Qwen/Qwen3-ASR-1.7B")
-MODEL_REVISION = os.getenv("MODEL_REVISION")
+VERSION = "2.0.0"
+MODEL_ID = os.getenv("MODEL_ID", MODEL_NAME)
+MODEL_REVISION = os.getenv("MODEL_REVISION", MODEL_COMMIT if MODEL_ID == MODEL_NAME else None)
 DEVICE_MAP = os.getenv("DEVICE_MAP", "cuda:0")
-DTYPE = os.getenv("DTYPE", "bfloat16")
-FORCED_ALIGNER_MODEL_ID = os.getenv("FORCED_ALIGNER_MODEL_ID", "Qwen/Qwen3-ForcedAligner-0.6B")
-FORCED_ALIGNER_REVISION = os.getenv("FORCED_ALIGNER_REVISION")
-FORCED_ALIGNER_DEVICE_MAP = os.getenv("FORCED_ALIGNER_DEVICE_MAP", DEVICE_MAP)
-FORCED_ALIGNER_DTYPE = os.getenv("FORCED_ALIGNER_DTYPE", DTYPE)
-MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "512"))
-MAX_BATCH = int(os.getenv("MAX_BATCH", "1"))
+DTYPE = os.getenv("DTYPE", "float32" if DEVICE_MAP == "cpu" else "float16")
+MAX_BATCH = max(1, int(os.getenv("MAX_BATCH", "8")))
 MAX_CONCURRENT_TRANSCRIBE = int(os.getenv("MAX_CONCURRENT_TRANSCRIBE", "1"))
 MAX_BACKEND_IN_FLIGHT_PER_REPLICA = max(1, int(os.getenv("MAX_BACKEND_IN_FLIGHT_PER_REPLICA", "2")))
 MAX_BACKEND_QUEUE_REQUESTS = max(0, int(os.getenv("MAX_BACKEND_QUEUE_REQUESTS", "8")))
@@ -42,12 +42,11 @@ DEFAULT_FINANCE_PROMPT_PATH = os.getenv(
     os.path.join(os.path.dirname(__file__), "prompts", "finance_terms.txt"),
 )
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
-CHUNK_SECONDS = float(os.getenv("CHUNK_SECONDS", "600"))
-CHUNK_OVERLAP_SECONDS = float(os.getenv("CHUNK_OVERLAP_SECONDS", "1"))
-CONTEXT_TAIL_CHARS = int(os.getenv("CONTEXT_TAIL_CHARS", "200"))
-NORMALIZE_ZH_NUMBERS = (
-    os.getenv("NORMALIZE_ZH_NUMBERS", "1").strip().lower()
-    not in ("0", "false", "no", "off")
+NORMALIZE_ZH_NUMBERS = os.getenv("NORMALIZE_ZH_NUMBERS", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
 )
 MCP_MAX_INPUT_BYTES = int(os.getenv("MCP_MAX_INPUT_BYTES", str(32 * 1024 * 1024)))
 BACKEND_HOST = os.getenv("BACKEND_HOST", "127.0.0.1")
@@ -90,16 +89,7 @@ _MIME_SUFFIX_OVERRIDES = {
     "video/quicktime": ".mov",
 }
 
-_OVERLAP_IGNORED_CHARS = set(
-    " \t\r\n"
-    "，。！？、；：,.!?;:"
-    "“”‘’\"'`"
-    "（）()【】[]《》<>"
-    "…—–-~～"
-)
-
-_SENTENCE_BOUNDARY_CHARS = set("。！？!?…")
-_SUPPORTED_RESPONSE_FORMATS = {"json", "verbose_json"}
+_SUPPORTED_RESPONSE_FORMATS = {"json", "verbose_json", "text", "srt", "vtt"}
 _SUPPORTED_TIMESTAMP_GRANULARITIES = {"sentence", "segment", "word"}
 _SENTENCE_TIMESTAMP_ALIASES = {"sentence", "segment"}
 
@@ -108,6 +98,8 @@ _SENTENCE_TIMESTAMP_ALIASES = {"sentence", "segment"}
 class TranscriptionRequestOptions:
     response_format: str = "json"
     timestamp_granularities: tuple[str, ...] = ()
+    transcript_mode: str = "verbatim"
+    transcript: Optional[str] = None
 
     @property
     def return_sentence_timestamps(self) -> bool:
@@ -132,14 +124,7 @@ def _load_prompt_terms(path: str) -> tuple[str, ...]:
     return tuple(terms)
 
 
-def _build_default_finance_prompt(path: str = DEFAULT_FINANCE_PROMPT_PATH) -> str:
-    terms = _load_prompt_terms(path)
-    if not terms:
-        return ""
-    return "财经/投资类音频术语参考：" + "、".join(terms) + "。英文术语和缩写保持原样。"
-
-
-DEFAULT_FINANCE_PROMPT = _build_default_finance_prompt()
+DEFAULT_TERMS = _load_prompt_terms(DEFAULT_FINANCE_PROMPT_PATH)
 
 
 class InputValidationError(ValueError):
@@ -186,18 +171,6 @@ class BackendReplica:
     health: Optional[dict[str, Any]] = None
 
 
-def _forced_aligner_model_id() -> str:
-    return (FORCED_ALIGNER_MODEL_ID or "").strip()
-
-
-def sentence_timestamps_enabled() -> bool:
-    return bool(_forced_aligner_model_id())
-
-
-def _model_forced_aligner_loaded() -> bool:
-    return _model is not None and getattr(_model, "forced_aligner", None) is not None
-
-
 def _flatten_option_values(values: Optional[str | Sequence[str]]) -> list[str]:
     if values is None:
         return []
@@ -215,13 +188,17 @@ def _flatten_option_values(values: Optional[str | Sequence[str]]) -> list[str]:
 def normalize_transcription_options(
     response_format: Optional[str] = None,
     timestamp_granularities: Optional[str | Sequence[str]] = None,
+    transcript_mode: str = "verbatim",
+    transcript: Optional[str] = None,
 ) -> TranscriptionRequestOptions:
+    if transcript_mode not in ("clean", "verbatim"):
+        raise InputValidationError("transcript_mode must be verbatim or clean")
+    if transcript is not None and not transcript.strip():
+        raise InputValidationError("Provide the complete transcript to align")
     normalized_format = (response_format or "json").strip().lower()
     if normalized_format not in _SUPPORTED_RESPONSE_FORMATS:
         allowed = ", ".join(sorted(_SUPPORTED_RESPONSE_FORMATS))
-        raise InputValidationError(
-            f"response_format must be one of: {allowed}. Got {response_format!r}."
-        )
+        raise InputValidationError(f"response_format must be one of: {allowed}. Got {response_format!r}.")
 
     raw_granularities = _flatten_option_values(timestamp_granularities)
     granularities: list[str] = []
@@ -234,24 +211,25 @@ def normalize_transcription_options(
             raise InputValidationError(
                 f"timestamp_granularities only supports: {allowed}. Got {raw_value!r}."
             )
-        if normalized == "word":
-            raise InputValidationError(
-                "timestamp_granularities=word is not supported by this service; "
-                "use sentence timestamps instead."
-            )
         if normalized in _SENTENCE_TIMESTAMP_ALIASES:
             normalized = "sentence"
         if normalized not in granularities:
             granularities.append(normalized)
 
-    if granularities and normalized_format != "verbose_json":
-        raise InputValidationError(
-            "timestamp_granularities requires response_format=verbose_json."
-        )
+    if normalized_format in ("srt", "vtt"):
+        if "word" in granularities:
+            raise InputValidationError("Use verbose_json to request word timings")
+        granularities = ["sentence"]
+    if transcript is not None and not granularities:
+        granularities = ["sentence", "word"]
+    if granularities and normalized_format not in ("verbose_json", "srt", "vtt"):
+        raise InputValidationError("timestamp_granularities requires response_format=verbose_json.")
 
     return TranscriptionRequestOptions(
         response_format=normalized_format,
         timestamp_granularities=tuple(granularities),
+        transcript_mode=transcript_mode,
+        transcript=transcript,
     )
 
 
@@ -409,11 +387,17 @@ def _refresh_backend_summary_locked() -> None:
 
     ready_replicas = [replica for replica in _backend_replicas if replica.ready]
     _backend_ready = bool(ready_replicas)
-    _backend_last_error = "" if ready_replicas else next(
-        (replica.last_error for replica in _backend_replicas if replica.last_error),
-        _backend_last_error,
+    _backend_last_error = (
+        ""
+        if ready_replicas
+        else next(
+            (replica.last_error for replica in _backend_replicas if replica.last_error),
+            _backend_last_error,
+        )
     )
-    started_at_values = [replica.started_at for replica in _backend_replicas if replica.started_at is not None]
+    started_at_values = [
+        replica.started_at for replica in _backend_replicas if replica.started_at is not None
+    ]
     _backend_started_at = min(started_at_values) if started_at_values else None
 
 
@@ -511,7 +495,7 @@ def _probe_single_backend_health(base_url: str) -> tuple[bool, Optional[dict[str
     import httpx
 
     try:
-        with httpx.Client(timeout=httpx.Timeout(3.0, connect=1.0)) as client:
+        with httpx.Client(trust_env=False, timeout=httpx.Timeout(3.0, connect=1.0)) as client:
             response = client.get(f"{base_url.rstrip('/')}/health")
     except httpx.HTTPError as exc:
         return False, None, str(exc)
@@ -583,7 +567,11 @@ async def wait_for_backend_ready(timeout_s: Optional[float] = None) -> None:
         alive_replicas = [replica for replica in replicas if _replica_alive(replica)]
         if not alive_replicas:
             exited_replica = next(
-                (replica for replica in replicas if replica.process is not None and replica.process.poll() is not None),
+                (
+                    replica
+                    for replica in replicas
+                    if replica.process is not None and replica.process.poll() is not None
+                ),
                 None,
             )
             if exited_replica is not None and exited_replica.process is not None:
@@ -607,7 +595,9 @@ async def wait_for_backend_ready(timeout_s: Optional[float] = None) -> None:
         await asyncio.sleep(BACKEND_POLL_INTERVAL)
 
     _backend_ready = False
-    _backend_last_error = f"Timed out after {int(timeout_s or BACKEND_START_TIMEOUT)}s waiting for ASR backends."
+    _backend_last_error = (
+        f"Timed out after {int(timeout_s or BACKEND_START_TIMEOUT)}s waiting for ASR backends."
+    )
     raise BackendUnavailableError(_backend_last_error)
 
 
@@ -651,12 +641,6 @@ def _get_torch():
     return torch
 
 
-def _get_qwen_asr_model():
-    from qwen_asr import Qwen3ASRModel
-
-    return Qwen3ASRModel
-
-
 def _torch_dtype(dtype_str: str):
     torch = _get_torch()
     s = (dtype_str or "").lower()
@@ -664,6 +648,8 @@ def _torch_dtype(dtype_str: str):
         return torch.bfloat16
     if s in ("fp16", "float16"):
         return torch.float16
+    if s not in ("fp32", "float32"):
+        raise ValueError("Unknown dtype")
     return torch.float32
 
 
@@ -685,26 +671,7 @@ def load_model(model_id: str, revision: Optional[str] = None, *, force: bool = F
             _model_last_error = ""
 
         try:
-            qwen3_asr_model = _get_qwen_asr_model()
-            kwargs = dict(
-                torch_dtype=_torch_dtype(DTYPE),
-                device_map=DEVICE_MAP,
-                max_inference_batch_size=MAX_BATCH,
-                max_new_tokens=MAX_NEW_TOKENS,
-            )
-            if revision:
-                kwargs["revision"] = revision
-            forced_aligner_model_id = _forced_aligner_model_id()
-            if forced_aligner_model_id:
-                forced_aligner_kwargs = {
-                    "dtype": _torch_dtype(FORCED_ALIGNER_DTYPE),
-                    "device_map": FORCED_ALIGNER_DEVICE_MAP,
-                }
-                if FORCED_ALIGNER_REVISION:
-                    forced_aligner_kwargs["revision"] = FORCED_ALIGNER_REVISION
-                kwargs["forced_aligner"] = forced_aligner_model_id
-                kwargs["forced_aligner_kwargs"] = forced_aligner_kwargs
-            loaded_model = qwen3_asr_model.from_pretrained(model_id, **kwargs)
+            loaded_model = CohereEngine(model_id, revision, DEVICE_MAP, _torch_dtype(DTYPE), MAX_BATCH)
             with _model_state_lock:
                 _model = loaded_model
                 _current_model_id = model_id
@@ -724,420 +691,6 @@ def ensure_model():
         missing_model = _model is None
     if missing_model:
         load_model(_current_model_id, _current_model_revision)
-
-
-def map_language(lang: Optional[str]) -> Optional[str]:
-    if not lang:
-        return None
-    normalized = lang.strip().lower()
-    if normalized in ("zh", "zh-cn", "zh_cn", "chinese", "中文"):
-        return "Chinese"
-    if normalized in ("en", "english", "英文"):
-        return "English"
-    return lang
-
-
-def _to_wav16k_mono(input_path: str) -> str:
-    out_path = tempfile.mktemp(suffix=".wav")
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        input_path,
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-vn",
-        out_path,
-    ]
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.decode("utf-8", errors="ignore")[-2000:])
-    return out_path
-
-
-def _ffprobe_duration_seconds(path: str) -> Optional[float]:
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=nk=1:nw=1",
-        path,
-    ]
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if p.returncode != 0:
-        return None
-    try:
-        value = float((p.stdout or "").strip())
-        if math.isfinite(value) and value > 0:
-            return value
-    except Exception:
-        return None
-    return None
-
-
-def _extract_wav_segment(input_wav: str, start_s: float, duration_s: float, out_wav: str) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{start_s:.3f}",
-        "-t",
-        f"{duration_s:.3f}",
-        "-i",
-        input_wav,
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-vn",
-        out_wav,
-    ]
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.decode("utf-8", errors="ignore")[-2000:])
-
-
-def _split_wav_with_overlap(input_wav: str, chunk_s: float, overlap_s: float) -> tuple[list[str], str]:
-    duration_s = _ffprobe_duration_seconds(input_wav)
-    if not duration_s:
-        return ([input_wav], "")
-
-    chunk_s = float(chunk_s)
-    overlap_s = float(overlap_s)
-    if chunk_s <= 0 or overlap_s < 0 or chunk_s <= overlap_s:
-        return ([input_wav], "")
-
-    if duration_s <= chunk_s + 0.25:
-        return ([input_wav], "")
-
-    stride_s = chunk_s - overlap_s
-    out_dir = tempfile.mkdtemp(prefix="qwen3asr_chunks_")
-    chunks: list[str] = []
-
-    start = 0.0
-    idx = 0
-    while start < duration_s - 0.05:
-        seg_dur = min(chunk_s, max(0.0, duration_s - start))
-        if seg_dur <= 0.05:
-            break
-        out_path = os.path.join(out_dir, f"chunk_{idx:06d}.wav")
-        _extract_wav_segment(input_wav, start, seg_dur, out_path)
-        chunks.append(out_path)
-        idx += 1
-        start += stride_s
-
-    if not chunks:
-        shutil.rmtree(out_dir, ignore_errors=True)
-        return ([input_wav], "")
-
-    return (chunks, out_dir)
-
-
-def _max_overlap_suffix_prefix(a: str, b: str, max_len: int = 160) -> int:
-    if not a or not b:
-        return 0
-    a_tail = a[-max_len:]
-    b_head = b[:max_len]
-    max_l = min(len(a_tail), len(b_head))
-    for length in range(max_l, 10, -1):
-        if a_tail[-length:] == b_head[:length]:
-            return length
-    return 0
-
-
-def _overlap_units(text: str) -> list[tuple[str, int]]:
-    units: list[tuple[str, int]] = []
-    for index, ch in enumerate(text or ""):
-        if ch in _OVERLAP_IGNORED_CHARS:
-            continue
-        units.append((ch.lower() if ch.isascii() else ch, index))
-    return units
-
-
-def _fuzzy_overlap_threshold(length: int) -> float:
-    if length >= 80:
-        return 0.84
-    if length >= 40:
-        return 0.87
-    return 0.91
-
-
-def _max_fuzzy_overlap_suffix_prefix(
-    a: str,
-    b: str,
-    max_len: int = 260,
-    min_len: int = 12,
-) -> int:
-    if not a or not b:
-        return 0
-
-    a_tail = a[-max_len:]
-    b_head = b[:max_len]
-    a_units = _overlap_units(a_tail)
-    b_units = _overlap_units(b_head)
-    max_l = min(len(a_units), len(b_units))
-    if max_l < min_len:
-        return 0
-
-    for length in range(max_l, min_len - 1, -1):
-        a_norm = "".join(ch for ch, _ in a_units[-length:])
-        b_norm = "".join(ch for ch, _ in b_units[:length])
-        ratio = difflib.SequenceMatcher(None, a_norm, b_norm, autojunk=False).ratio()
-        if ratio >= _fuzzy_overlap_threshold(length):
-            return b_units[length - 1][1] + 1
-    return 0
-
-
-def _trim_overlap_boundary(merged: str, text: str, overlap: int) -> int:
-    if overlap <= 0 or not merged:
-        return overlap
-    while overlap < len(text) and text[overlap] in _OVERLAP_IGNORED_CHARS and merged[-1] in _OVERLAP_IGNORED_CHARS:
-        overlap += 1
-    return overlap
-
-
-def _joiner_for_texts(merged: str, text: str) -> str:
-    joiner = ""
-    if merged and not merged.endswith(("\n", "。", "！", "？", "!", "?", "…")) and not text.startswith(
-        ("，", "。", "！", "？", ",", ".", "!", "?", "；", ";", "：", ":", "、")
-    ):
-        a_last = merged[-1]
-        b_first = text[0]
-        if (
-            a_last.isascii()
-            and b_first.isascii()
-            and (a_last.isalnum() or a_last in ("%", "/"))
-            and b_first.isalnum()
-        ):
-            joiner = " "
-    elif merged and merged.endswith(("。", "！", "？", "!", "?", "…")) and not merged.endswith("\n"):
-        joiner = "\n"
-    return joiner
-
-
-def _merge_texts_with_overlap(texts: list[str], fuzzy: bool = False) -> str:
-    merged = ""
-    for text in texts:
-        text = (text or "").strip()
-        if not text:
-            continue
-        if not merged:
-            merged = text
-            continue
-        overlap = _max_overlap_suffix_prefix(merged, text)
-        if overlap > 0:
-            overlap = _trim_overlap_boundary(merged, text, overlap)
-            merged += text[overlap:]
-            continue
-        if fuzzy:
-            overlap = _max_fuzzy_overlap_suffix_prefix(merged, text)
-            if overlap > 0:
-                overlap = _trim_overlap_boundary(merged, text, overlap)
-                merged += text[overlap:]
-                continue
-
-        merged += _joiner_for_texts(merged, text) + text
-    return merged
-
-
-@dataclass(frozen=True)
-class _SentenceSlice:
-    text: str
-    alignable_length: int
-
-
-@dataclass(frozen=True)
-class _AlignmentItem:
-    text: str
-    alignable_length: int
-    start: float
-    end: float
-
-
-def _alignment_key(text: str) -> str:
-    return "".join(
-        ch.lower() if ch.isascii() else ch
-        for ch in str(text or "")
-        if ch == "'" or ch.isalnum()
-    )
-
-
-def _is_sentence_boundary(text: str, index: int) -> bool:
-    ch = text[index]
-    if ch in "\r\n":
-        return True
-    if ch in _SENTENCE_BOUNDARY_CHARS:
-        return True
-    if ch in (".", "．"):
-        prev_ch = text[index - 1] if index > 0 else ""
-        next_ch = text[index + 1] if index + 1 < len(text) else ""
-        return not (prev_ch.isdigit() and next_ch.isdigit())
-    return False
-
-
-def _split_transcript_sentences(text: str) -> list[_SentenceSlice]:
-    value = text or ""
-    sentences: list[_SentenceSlice] = []
-    start = 0
-    for index, _ in enumerate(value):
-        if not _is_sentence_boundary(value, index):
-            continue
-        chunk = value[start : index + 1].strip()
-        if chunk:
-            sentences.append(
-                _SentenceSlice(text=chunk, alignable_length=len(_alignment_key(chunk)))
-            )
-        start = index + 1
-
-    tail = value[start:].strip()
-    if tail:
-        sentences.append(_SentenceSlice(text=tail, alignable_length=len(_alignment_key(tail))))
-    return sentences
-
-
-def _coerce_finite_float(value: Any) -> Optional[float]:
-    try:
-        coerced = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(coerced):
-        return None
-    return coerced
-
-
-def _extract_alignment_items(time_stamps: Any) -> list[_AlignmentItem]:
-    source_items = getattr(time_stamps, "items", time_stamps or [])
-    items: list[_AlignmentItem] = []
-    for item in source_items:
-        if isinstance(item, dict):
-            raw_text = item.get("text", "")
-            start_value = item.get("start_time", item.get("start"))
-            end_value = item.get("end_time", item.get("end"))
-        else:
-            raw_text = getattr(item, "text", "")
-            start_value = getattr(item, "start_time", getattr(item, "start", None))
-            end_value = getattr(item, "end_time", getattr(item, "end", None))
-
-        key = _alignment_key(str(raw_text or ""))
-        start = _coerce_finite_float(start_value)
-        end = _coerce_finite_float(end_value)
-        if not key or start is None or end is None or end < start:
-            continue
-        items.append(
-            _AlignmentItem(
-                text=str(raw_text or ""),
-                alignable_length=len(key),
-                start=start,
-                end=end,
-            )
-        )
-    return items
-
-
-def _round_timestamp(value: float, duration: Optional[float] = None) -> float:
-    if duration is not None and math.isfinite(duration) and duration > 0:
-        value = min(max(0.0, value), duration)
-    return round(float(value), 3)
-
-
-def _fallback_sentence_timestamps(
-    sentence_slices: list[_SentenceSlice],
-    duration: Optional[float],
-) -> list[dict[str, Any]]:
-    usable_duration = duration if duration is not None and math.isfinite(duration) and duration > 0 else 0.0
-    weights = [max(1, sentence.alignable_length) for sentence in sentence_slices]
-    total_weight = sum(weights) or 1
-    cursor = 0.0
-    sentences: list[dict[str, Any]] = []
-    for index, (sentence, weight) in enumerate(zip(sentence_slices, weights)):
-        start = cursor
-        if index == len(sentence_slices) - 1:
-            end = usable_duration
-        else:
-            end = cursor + usable_duration * weight / total_weight
-        cursor = end
-        sentence_text = sentence.text
-        if NORMALIZE_ZH_NUMBERS and sentence_text:
-            sentence_text = normalize_zh_numbers(sentence_text)
-        sentences.append(
-            {
-                "id": index,
-                "text": sentence_text,
-                "start": _round_timestamp(start, duration),
-                "end": _round_timestamp(end, duration),
-            }
-        )
-    return sentences
-
-
-def build_sentence_timestamps(
-    text: str,
-    time_stamps: Any,
-    duration: Optional[float] = None,
-) -> list[dict[str, Any]]:
-    sentence_slices = _split_transcript_sentences(text or "")
-    if not sentence_slices:
-        return []
-
-    alignment_items = _extract_alignment_items(time_stamps)
-    if not alignment_items:
-        return _fallback_sentence_timestamps(sentence_slices, duration)
-
-    assignments: list[list[_AlignmentItem]] = []
-    item_index = 0
-    for sentence_index, sentence in enumerate(sentence_slices):
-        start_index = item_index
-        consumed = 0
-        target = sentence.alignable_length
-        while item_index < len(alignment_items) and (
-            consumed < target or (target == 0 and item_index == start_index)
-        ):
-            consumed += alignment_items[item_index].alignable_length
-            item_index += 1
-        assigned_items = alignment_items[start_index:item_index]
-        if not assigned_items and item_index < len(alignment_items):
-            assigned_items = [alignment_items[item_index]]
-            item_index += 1
-        assignments.append(assigned_items)
-
-    if item_index < len(alignment_items) and assignments:
-        assignments[-1].extend(alignment_items[item_index:])
-
-    sentences: list[dict[str, Any]] = []
-    for index, (sentence, assigned_items) in enumerate(zip(sentence_slices, assignments)):
-        sentence_text = sentence.text
-        if NORMALIZE_ZH_NUMBERS and sentence_text:
-            sentence_text = normalize_zh_numbers(sentence_text)
-        if assigned_items:
-            start = assigned_items[0].start
-            end = assigned_items[-1].end
-        else:
-            fallback = _fallback_sentence_timestamps([sentence], duration)
-            start = fallback[0]["start"] if fallback else 0.0
-            end = fallback[0]["end"] if fallback else 0.0
-        sentences.append(
-            {
-                "id": index,
-                "text": sentence_text,
-                "start": _round_timestamp(start, duration),
-                "end": _round_timestamp(end, duration),
-            }
-        )
-    return sentences
-
-
-def _build_transcription_context(prompt: Optional[str]) -> str:
-    user_prompt = (prompt or "").strip()
-    if not DEFAULT_FINANCE_PROMPT:
-        return user_prompt
-    if user_prompt:
-        return f"{user_prompt}\n{DEFAULT_FINANCE_PROMPT}"
-    return DEFAULT_FINANCE_PROMPT
 
 
 def _clear_cuda_cache() -> None:
@@ -1166,134 +719,11 @@ def _cuda_oom_detail(exc: Exception) -> dict:
         "message": "CUDA 显存不足：当前模型/输入在推理时超出 GPU 可用显存。",
         "tips": [
             "将 MAX_BATCH 调小（建议 1）",
-            "将 MAX_NEW_TOKENS 调小（如 128/256）",
-            "换更小模型（如 Qwen/Qwen3-ASR-0.6B）或使用更多 GPU",
             "超长音频/视频建议先截短或分段再转写",
             "可尝试设置 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True（缓解显存碎片/保留块）",
         ],
         "exception": str(exc),
     }
-
-
-def _transcribe_path(in_path: str, lang: Optional[str], context: str) -> tuple[str, Optional[str]]:
-    wav_path = None
-    chunk_dir = ""
-    try:
-        wav_path = _to_wav16k_mono(in_path)
-        chunk_paths, chunk_dir = _split_wav_with_overlap(
-            wav_path, CHUNK_SECONDS, CHUNK_OVERLAP_SECONDS
-        )
-
-        texts: list[str] = []
-        langs: list[str] = []
-        prev_tail = ""
-        base_context = (context or "").strip()
-        for chunk_path in chunk_paths:
-            chunk_context = base_context
-            if CONTEXT_TAIL_CHARS > 0 and prev_tail:
-                chunk_context = f"{base_context}\n{prev_tail}" if base_context else prev_tail
-
-            results = _model.transcribe(audio=chunk_path, context=chunk_context, language=lang)
-            chunk_text = ""
-            if results:
-                seg_texts: list[str] = []
-                for result in results:
-                    result_text = (getattr(result, "text", "") or "").strip()
-                    if result_text:
-                        seg_texts.append(result_text)
-                    result_lang = (getattr(result, "language", "") or "").strip()
-                    if result_lang:
-                        langs.append(result_lang)
-                chunk_text = _merge_texts_with_overlap(seg_texts)
-                if chunk_text:
-                    texts.append(chunk_text)
-            if CONTEXT_TAIL_CHARS > 0:
-                prev_tail = chunk_text[-CONTEXT_TAIL_CHARS:] if chunk_text else ""
-            _clear_cuda_cache()
-
-        merged_text = _merge_texts_with_overlap(texts, fuzzy=True)
-        if NORMALIZE_ZH_NUMBERS and merged_text:
-            merged_text = normalize_zh_numbers(merged_text)
-        merged_lang = lang
-        if not merged_lang:
-            uniq = [value for value in dict.fromkeys([value for value in langs if value])]
-            merged_lang = ",".join(uniq) if uniq else None
-        return (merged_text, merged_lang)
-    finally:
-        if wav_path and os.path.exists(wav_path):
-            try:
-                os.remove(wav_path)
-            except Exception:
-                pass
-        if chunk_dir:
-            shutil.rmtree(chunk_dir, ignore_errors=True)
-
-
-def _transcribe_path_with_sentence_timestamps(
-    in_path: str,
-    lang: Optional[str],
-    context: str,
-) -> dict[str, Any]:
-    wav_path = None
-    try:
-        wav_path = _to_wav16k_mono(in_path)
-        duration = _ffprobe_duration_seconds(wav_path)
-        results = _model.transcribe(
-            audio=wav_path,
-            context=context,
-            language=lang,
-            return_time_stamps=True,
-        )
-
-        texts: list[str] = []
-        langs: list[str] = []
-        sentences: list[dict[str, Any]] = []
-        if results:
-            for result in results:
-                result_text = (getattr(result, "text", "") or "").strip()
-                if result_text:
-                    texts.append(result_text)
-                    sentences.extend(
-                        build_sentence_timestamps(
-                            result_text,
-                            getattr(result, "time_stamps", None),
-                            duration=duration,
-                        )
-                    )
-                result_lang = (getattr(result, "language", "") or "").strip()
-                if result_lang:
-                    langs.append(result_lang)
-
-        merged_text = _merge_texts_with_overlap(texts)
-        if NORMALIZE_ZH_NUMBERS and merged_text:
-            merged_text = normalize_zh_numbers(merged_text)
-
-        if not sentences and merged_text:
-            sentences = build_sentence_timestamps(merged_text, None, duration=duration)
-
-        for index, sentence in enumerate(sentences):
-            sentence["id"] = index
-
-        merged_lang = lang
-        if not merged_lang:
-            uniq = [value for value in dict.fromkeys([value for value in langs if value])]
-            merged_lang = ",".join(uniq) if uniq else None
-
-        duration_value = duration
-        if duration_value is None and sentences:
-            duration_value = max(float(sentence["end"]) for sentence in sentences)
-        return {
-            "text": merged_text,
-            "language": merged_lang,
-            "duration": _round_timestamp(duration_value or 0.0),
-            "sentences": sentences,
-        }
-    finally:
-        if wav_path and os.path.exists(wav_path):
-            try:
-                os.remove(wav_path)
-            except Exception:
-                pass
 
 
 def _write_temp_input(data: bytes, suffix: str) -> str:
@@ -1350,8 +780,10 @@ def _backend_candidate_pool_locked() -> list[BackendReplica]:
         return []
 
     ready_replicas = [replica for replica in _backend_replicas if replica.ready]
-    return ready_replicas or [replica for replica in _backend_replicas if _replica_alive(replica)] or list(
-        _backend_replicas
+    return (
+        ready_replicas
+        or [replica for replica in _backend_replicas if _replica_alive(replica)]
+        or list(_backend_replicas)
     )
 
 
@@ -1362,8 +794,7 @@ def _reserve_backend_replica_locked(excluded_replica_ids: set[int]) -> Optional[
     candidates = [
         replica
         for replica in pool
-        if id(replica) not in excluded_replica_ids
-        and replica.in_flight < MAX_BACKEND_IN_FLIGHT_PER_REPLICA
+        if id(replica) not in excluded_replica_ids and replica.in_flight < MAX_BACKEND_IN_FLIGHT_PER_REPLICA
     ]
     if not candidates:
         return None
@@ -1469,13 +900,22 @@ async def _post_transcription_to_backend(
 ) -> dict:
     import httpx
 
-    form_data: list[tuple[str, str]] = [("response_format", options.response_format)]
-    if language is not None:
-        form_data.append(("language", language))
-    if prompt is not None:
-        form_data.append(("prompt", prompt))
-    for granularity in options.timestamp_granularities:
-        form_data.append(("timestamp_granularities[]", granularity))
+    # Workers always return structured results. Render plain text/subtitles once
+    # at the public boundary. httpx multipart data uses a mapping of lists.
+    form_data = {
+        "response_format": "verbose_json"
+        if options.response_format in ("srt", "vtt")
+        else ("json" if options.response_format == "text" else options.response_format),
+        "transcript_mode": options.transcript_mode,
+    }
+    if language:
+        form_data["language"] = language
+    if prompt:
+        form_data["prompt"] = prompt
+    if options.transcript is not None:
+        form_data["transcript"] = options.transcript
+    if options.timestamp_granularities:
+        form_data["timestamp_granularities[]"] = list(options.timestamp_granularities)
 
     file_suffix = suffix if _SAFE_SUFFIX_RE.match(suffix or "") else ".bin"
     files = {
@@ -1487,7 +927,7 @@ async def _post_transcription_to_backend(
     }
     timeout = httpx.Timeout(BACKEND_HTTP_TIMEOUT, connect=5.0)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
             response = await client.post(
                 f"{base_url.rstrip('/')}/v1/audio/transcriptions",
                 data=form_data,
@@ -1502,6 +942,8 @@ async def _post_transcription_to_backend(
         except ValueError:
             payload = {"detail": response.text or f"Backend returned HTTP {response.status_code}"}
         detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+        if response.status_code == 400:
+            raise InputValidationError(str(detail))
         if response.status_code == 507 and isinstance(detail, dict):
             raise CudaOOMTranscriptionError(detail)
         raise BackendTranscriptionError(
@@ -1583,68 +1025,46 @@ async def _transcribe_input_bytes_via_backend(
     raise BackendUnavailableError(_backend_busy_error_message())
 
 
-async def _transcribe_input_bytes_local(
-    data: bytes,
-    suffix: str = ".bin",
-    language: Optional[str] = None,
-    prompt: Optional[str] = None,
-    options: Optional[TranscriptionRequestOptions] = None,
-) -> dict:
-    options = options or TranscriptionRequestOptions()
+def _run_inference(data, suffix, language, prompt, options):
     ensure_model()
-    if options.return_sentence_timestamps and not _model_forced_aligner_loaded():
-        raise InputValidationError(
-            "sentence timestamps require a loaded forced aligner. "
-            "Set FORCED_ALIGNER_MODEL_ID to a Qwen3-ForcedAligner checkpoint."
-        )
-
-    input_path = _write_temp_input(data, suffix)
-    mapped_language = map_language(language)
-    context = _build_transcription_context(prompt)
-
+    model = _model
+    if model is None:
+        raise BackendUnavailableError("Model reload in progress")
+    input_path = _write_temp_input(data, suffix if _SAFE_SUFFIX_RE.fullmatch(suffix or "") else ".bin")
     try:
+        result = model.recognize(
+            input_path,
+            language,
+            options.transcript_mode,
+            bool(options.timestamp_granularities),
+            options.transcript,
+        )
+        return format_result(result, language, options, glossary(prompt, DEFAULT_TERMS), NORMALIZE_ZH_NUMBERS)
+    finally:
+        os.unlink(input_path)
+
+
+async def _transcribe_input_bytes_local(data, suffix=".bin", language=None, prompt=None, options=None):
+    options = options or TranscriptionRequestOptions()
+    async with _transcribe_sem:
+        task = asyncio.create_task(asyncio.to_thread(_run_inference, data, suffix, language, prompt, options))
         try:
-            async with _transcribe_sem:
-                if options.return_sentence_timestamps:
-                    transcribe_task = asyncio.create_task(
-                        asyncio.to_thread(
-                            _transcribe_path_with_sentence_timestamps,
-                            input_path,
-                            mapped_language,
-                            context,
-                        )
-                    )
-                else:
-                    transcribe_task = asyncio.create_task(
-                        asyncio.to_thread(_transcribe_path, input_path, mapped_language, context)
-                    )
-                try:
-                    result = await asyncio.shield(transcribe_task)
-                except asyncio.CancelledError:
-                    try:
-                        await transcribe_task
-                    finally:
-                        raise
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Do not release the GPU semaphore while an uncancellable thread is running.
+            try:
+                await task
+            finally:
+                raise
+        except BackendUnavailableError:
+            raise
+        except ValueError as exc:
+            raise InputValidationError(str(exc)) from exc
         except Exception as exc:
             if _is_cuda_oom_error(exc):
                 _clear_cuda_cache()
                 raise CudaOOMTranscriptionError(_cuda_oom_detail(exc)) from exc
             raise BackendTranscriptionError(str(exc)) from exc
-
-        if options.return_sentence_timestamps:
-            return result
-
-        merged_text, merged_lang = result
-        return {
-            "text": merged_text,
-            "language": merged_lang,
-        }
-    finally:
-        if input_path and os.path.exists(input_path):
-            try:
-                os.remove(input_path)
-            except Exception:
-                pass
 
 
 async def transcribe_input_bytes(
@@ -1654,15 +1074,21 @@ async def transcribe_input_bytes(
     prompt: Optional[str] = None,
     response_format: Optional[str] = None,
     timestamp_granularities: Optional[str | Sequence[str]] = None,
+    transcript_mode: str = "verbatim",
+    transcript: Optional[str] = None,
 ) -> dict:
     options = normalize_transcription_options(
-        response_format=response_format,
-        timestamp_granularities=timestamp_granularities,
+        response_format, timestamp_granularities, transcript_mode, transcript
     )
-    if options.return_sentence_timestamps and not sentence_timestamps_enabled():
-        raise InputValidationError(
-            "sentence timestamps require FORCED_ALIGNER_MODEL_ID to be configured."
-        )
+    if not data:
+        raise InputValidationError("empty file")
+    if transcript is not None and (prompt or transcript_mode != "verbatim"):
+        raise InputValidationError("Forced alignment preserves the transcript. Omit prompt and clean mode.")
+    try:
+        language = language_code(language)
+        glossary(prompt, DEFAULT_TERMS)
+    except ValueError as exc:
+        raise InputValidationError(str(exc)) from exc
     if should_manage_backend_process():
         return await _transcribe_input_bytes_via_backend(
             data,
@@ -1678,6 +1104,7 @@ async def transcribe_input_bytes(
         prompt=prompt,
         options=options,
     )
+
 
 async def reload_model_backend(model_id: str, revision: Optional[str] = None) -> dict:
     global _current_model_id, _current_model_revision
@@ -1697,7 +1124,8 @@ async def reload_model_backend(model_id: str, revision: Optional[str] = None) ->
         await wait_for_backend_ready()
         return get_health_payload()
 
-    load_model(model_id, revision, force=True)
+    async with _transcribe_sem:
+        await asyncio.to_thread(load_model, model_id, revision, force=True)
     return get_health_payload()
 
 
@@ -1720,10 +1148,7 @@ def _backend_message(
     if healthy:
         return ""
     if process_alive:
-        return (
-            "ASR backend worker 已启动，但健康检查尚未就绪。"
-            "这通常表示模型仍在加载权重到 GPU。"
-        )
+        return "ASR backend worker 已启动，但健康检查尚未就绪。这通常表示模型仍在加载权重到 GPU。"
     if exit_code is not None:
         return _backend_last_error or f"ASR backend exited with code {exit_code}."
     return _backend_last_error or probe_message or "ASR backend is not reachable."
@@ -1751,10 +1176,35 @@ def _managed_backend_runtime_locked() -> tuple[Optional[int], Optional[int], boo
         )
 
     backend_pid = details[0]["pid"] if details else None
-    backend_exit_code = next((detail["exit_code"] for detail in details if detail["exit_code"] is not None), None)
+    backend_exit_code = next(
+        (detail["exit_code"] for detail in details if detail["exit_code"] is not None), None
+    )
     backend_process_alive = any(detail["process_alive"] for detail in details)
     backend_ready_count = sum(1 for detail in details if detail["ready"])
     return backend_pid, backend_exit_code, backend_process_alive, backend_ready_count, details
+
+
+def _capabilities(loaded):
+    return {
+        "version": VERSION,
+        "engine": "cohere_asr_v2",
+        "max_batch": MAX_BATCH,
+        "transcript_modes": ["verbatim", "clean"],
+        "languages": LANGUAGES,
+        "prompt_mode": "glossary",
+        "finance_term_count": len(DEFAULT_TERMS),
+        "chunking": "native",
+        "chunk_seconds": 35,
+        "chunk_overlap_seconds": 0,
+        "context_tail_chars": 0,
+        "normalize_zh_numbers": NORMALIZE_ZH_NUMBERS,
+        "mcp_max_input_bytes": MCP_MAX_INPUT_BYTES,
+        "sentence_timestamps_enabled": True,
+        "word_timestamps_enabled": True,
+        "forced_aligner_model_id": _current_model_id,
+        "forced_aligner_loaded": loaded,
+        "alignment": "native",
+    }
 
 
 def get_health_payload() -> dict:
@@ -1780,7 +1230,7 @@ def get_health_payload() -> dict:
         backend_last_error = _backend_message(healthy, backend_process_alive, backend_exit_code, message)
         return {
             "status": "ok" if healthy else "degraded",
-            "backend": "qwen-asr-workers",
+            "backend": "cohere-asr-workers",
             "backend_ready": healthy,
             "backend_ready_count": backend_ready_count,
             "backend_replica_count": len(backend_replica_details),
@@ -1803,19 +1253,7 @@ def get_health_payload() -> dict:
             "backend_queue_waiters": backend_queue_waiters,
             "backend_queue_timeout_seconds": BACKEND_QUEUE_TIMEOUT_SECONDS,
             "backend_queue_poll_interval_seconds": BACKEND_QUEUE_POLL_INTERVAL_SECONDS,
-            "chunk_seconds": CHUNK_SECONDS,
-            "chunk_overlap_seconds": CHUNK_OVERLAP_SECONDS,
-            "context_tail_chars": CONTEXT_TAIL_CHARS,
-            "normalize_zh_numbers": NORMALIZE_ZH_NUMBERS,
-            "mcp_max_input_bytes": MCP_MAX_INPUT_BYTES,
-            "sentence_timestamps_enabled": sentence_timestamps_enabled(),
-            "forced_aligner_model_id": _forced_aligner_model_id() or None,
-            "forced_aligner_revision": FORCED_ALIGNER_REVISION,
-            "forced_aligner_device_map": FORCED_ALIGNER_DEVICE_MAP,
-            "forced_aligner_dtype": FORCED_ALIGNER_DTYPE,
-            "forced_aligner_loaded": bool(
-                backend_health and backend_health.get("forced_aligner_loaded")
-            ),
+            **_capabilities(healthy),
             "backend_host": BACKEND_HOST,
             "backend_port": BACKEND_PORT,
             "auto_backend_replicas": _env_flag(AUTO_BACKEND_REPLICAS_ENV, "1"),
@@ -1831,10 +1269,6 @@ def get_health_payload() -> dict:
         model_last_error = _model_last_error
         current_model_id = _current_model_id
         current_model_revision = _current_model_revision
-        forced_aligner_loaded = (
-            _model is not None and getattr(_model, "forced_aligner", None) is not None
-        )
-
     if model_loaded:
         local_backend_state = "ready"
         local_backend_message = ""
@@ -1850,7 +1284,7 @@ def get_health_payload() -> dict:
 
     return {
         "status": "ok" if model_loaded else "degraded",
-        "backend": "qwen-asr-local",
+        "backend": "cohere-asr-local",
         "backend_ready": model_loaded,
         "backend_state": local_backend_state,
         "backend_last_error": local_backend_message,
@@ -1867,17 +1301,7 @@ def get_health_payload() -> dict:
         "backend_queue_waiters": _backend_queue_waiters,
         "backend_queue_timeout_seconds": BACKEND_QUEUE_TIMEOUT_SECONDS,
         "backend_queue_poll_interval_seconds": BACKEND_QUEUE_POLL_INTERVAL_SECONDS,
-        "chunk_seconds": CHUNK_SECONDS,
-        "chunk_overlap_seconds": CHUNK_OVERLAP_SECONDS,
-        "context_tail_chars": CONTEXT_TAIL_CHARS,
-        "normalize_zh_numbers": NORMALIZE_ZH_NUMBERS,
-        "mcp_max_input_bytes": MCP_MAX_INPUT_BYTES,
-        "sentence_timestamps_enabled": sentence_timestamps_enabled(),
-        "forced_aligner_model_id": _forced_aligner_model_id() or None,
-        "forced_aligner_revision": FORCED_ALIGNER_REVISION,
-        "forced_aligner_device_map": FORCED_ALIGNER_DEVICE_MAP,
-        "forced_aligner_dtype": FORCED_ALIGNER_DTYPE,
-        "forced_aligner_loaded": forced_aligner_loaded,
+        **_capabilities(model_loaded),
         "started_at": model_load_started_at,
         "server_time": datetime.now().astimezone().isoformat(),
     }

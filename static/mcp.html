@@ -1,0 +1,193 @@
+<script defer src="/static/docs.js?v=2.0.0"></script>
+<main class="wrap guide">
+  <aside aria-label="MCP 目录">
+    <strong>MCP 接入</strong>
+    <a href="#connect">连接服务</a>
+    <a href="#claude">配置 Claude Code</a>
+    <a href="#tool">转写工具</a>
+    <a href="#example">Python 调用</a>
+    <a href="#resources">资源与提示词</a>
+    <a href="#help">常见问题</a>
+    <div class="related">
+      <a href="/docs/api">API 文档</a>
+      <a href="https://code.claude.com/docs/en/mcp" target="_blank" rel="noopener">Claude Code 文档 ↗</a>
+    </div>
+  </aside>
+  <article>
+    <section id="connect">
+      <h1>MCP 接入</h1>
+      <p>
+        通过 Streamable HTTP 把转写工具接入 Claude Code 或其他 MCP
+        客户端。服务一次接收一个文件，可转写、生成字幕或对齐已有文稿。
+      </p>
+      <div class="endpoint">
+        <span>服务地址</span>
+        <code data-origin data-path="/mcp/"></code>
+      </div>
+      <div class="probe">
+        <button id="check">
+          <svg><use href="#ic-mcp" /></svg>
+          检查连接
+        </button>
+        <p id="probe-status" role="status">仅读取工具列表，不上传文件。</p>
+      </div>
+    </section>
+    <section id="claude">
+      <h2>配置 Claude Code</h2>
+      <p>在项目目录运行下面的命令。示例使用当前页面的地址，客户端需要能访问这台服务器。</p>
+      <figure>
+        <figcaption>终端</figcaption>
+        <pre><code>claude mcp add --transport http transcribe <span data-origin></span>/mcp/
+claude mcp get transcribe</code></pre>
+      </figure>
+      <p>
+        也可以将以下配置合并到项目的
+        <code>.mcp.json</code>
+        ，已有的其他服务条目请保留。进入 Claude Code 后用
+        <code>/mcp</code>
+        确认连接。
+      </p>
+      <figure>
+        <figcaption>.mcp.json</figcaption>
+        <pre><code>{
+  "mcpServers": {
+    "transcribe": {
+      "type": "http",
+      "url": "<span data-origin></span>/mcp/"
+    }
+  }
+}</code></pre>
+      </figure>
+    </section>
+    <section id="tool">
+      <h2>转写工具</h2>
+      <div class="endpoint">
+        <span>工具名</span>
+        <code>transcribe_audio</code>
+      </div>
+      <p>
+        客户端需要读取文件并传入
+        Base64。服务器无法通过客户端本地路径直接读取文件。只提交你愿意交给该客户端和服务器处理的音视频。
+      </p>
+      <dl>
+        <dt>
+          audio_base64
+          <em>必填</em>
+        </dt>
+        <dd>
+          文件的 Base64 字符串或带 base64 的 Data URL。解码后上限为
+          <span id="limit">默认 32 MiB</span>
+          。大文件可用
+          <a href="/docs/api#transcribe">HTTP 文件上传</a>
+          。
+        </dd>
+        <dt>filename / mime_type</dt>
+        <dd>原始文件名和媒体类型，例如 sample.wav 和 audio/wav。建议至少传一个。</dd>
+        <dt>language / transcript_mode</dt>
+        <dd>默认自动识别语言，可指定 zh、en 等。模式可选 verbatim 原文转写或 clean 精简转写。</dd>
+        <dt>prompt</dt>
+        <dd>
+          用逗号分隔专名，或用
+          <code>原词=&gt;替换词</code>
+          校正转写结果。
+        </dd>
+        <dt>response_format</dt>
+        <dd>
+          默认 json 返回 text 和 language。verbose_json 支持时间戳。MCP 的 text 仍以对象返回，srt 和 vtt 返回含
+          text、format 的对象。
+        </dd>
+        <dt>timestamp_granularities</dt>
+        <dd>
+          传 JSON 数组
+          <code>["sentence", "word"]</code>
+          获取句和词的时间，单位为秒。需要同时设置
+          <code>response_format</code>
+          为 verbose_json。
+        </dd>
+        <dt>transcript</dt>
+        <dd>
+          传完整文稿并设置 verbose_json 即可对齐，省略 prompt 和 clean 模式。可用 srt 或 vtt 直接获取字幕。
+        </dd>
+      </dl>
+    </section>
+    <section id="example">
+      <h2>Python 调用</h2>
+      <p>
+        在 Python 3.12 环境中安装
+        <code>pip install mcp==1.29.0</code>
+        ，将 sample.wav 放在当前目录。下面的客户端自动完成编码和工具调用。
+      </p>
+      <figure>
+        <figcaption>Python · MCP SDK</figcaption>
+        <pre><code>import asyncio
+import base64
+from pathlib import Path
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+async def main():
+    audio = Path("sample.wav").read_bytes()
+    url = "<span data-origin></span>/mcp/"
+    async with streamable_http_client(url) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool("transcribe_audio", {
+                "audio_base64": base64.b64encode(audio).decode("ascii"),
+                "filename": "sample.wav",
+                "language": "zh",
+                "response_format": "verbose_json",
+                "timestamp_granularities": ["sentence"],
+            })
+            if result.isError:
+                raise RuntimeError(result.content)
+            print(result.structuredContent["text"])
+
+asyncio.run(main())</code></pre>
+      </figure>
+    </section>
+    <section id="resources">
+      <h2>资源与提示词</h2>
+      <p>支持 MCP 资源的客户端可以直接读取运行状态和调用说明。两份提示词分别用于发起转写和整理结果。</p>
+      <dl>
+        <dt>transcribe://health</dt>
+        <dd>模型就绪状态、语言列表、排队情况和输入大小限制。</dd>
+        <dt>transcribe://usage</dt>
+        <dd>参数、输出示例和当前限制。旧版 qwen3asr://health 和 qwen3asr://usage 仍可读取。</dd>
+        <dt>transcribe_audio_workflow</dt>
+        <dd>指导客户端选择参数并传送音频。</dd>
+        <dt>transcript_cleanup_workflow</dt>
+        <dd>整理段落和标点，保留事实、原意和不确定表述。</dd>
+      </dl>
+    </section>
+    <section id="help">
+      <h2>常见问题</h2>
+      <h3>连接成功，为什么无法转写？</h3>
+      <p>
+        检查连接只验证工具是否可发现。先查看
+        <a href="/health" target="_blank" rel="noopener">服务状态</a>
+        中的 backend_ready，再确认客户端提供了文件内容。超出大小限制时使用
+        <a href="/docs/api#start">HTTP API</a>
+        。
+      </p>
+      <h3>局域网返回 421 或 403</h3>
+      <p>
+        MCP 接受来自
+        <code>10.0.0.0/8</code>
+        和服务进程本机回环的连接。Docker 转发 localhost 时来源可能变成网关地址。可改用服务器的 10.x 地址，
+        或由管理员用 MCP_LOOPBACK_GATEWAY 指定单个可信网关，仅用于本机回环地址。Host
+        和 Origin 也必须通过验证。管理员可将可信服务来源写入
+        <code>MCP_ALLOWED_ORIGINS</code>
+        ，例如
+        <code>http://10.1.2.3:12301</code>
+        ，多个来源用逗号分隔，重新创建容器生效。配置只填协议、主机和端口，不含 /mcp/
+        路径。它不会扩大客户端来源网段。
+      </p>
+      <h3>地址能在浏览器打开吗？</h3>
+      <p>
+        <code>/mcp/</code>
+        用于协议请求。请在本页检查连接，或用 MCP 客户端访问。若客户端在其他电脑运行，localhost 指向客户端本机。
+      </p>
+    </section>
+  </article>
+</main>

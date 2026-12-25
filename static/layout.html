@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>{{title}} · Scisaga Transcribe</title>
+    <link rel="icon" href="/static/favicon.svg" />
+    <link rel="stylesheet" href="/static/style.css?v=2.0.0" />
+    <script defer src="/static/site.js?v=2.0.0"></script>
+  </head>
+  <body>
+    <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <symbol id="ic-copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="13" height="13" rx="3" />
+        <path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2" />
+      </symbol>
+      <symbol id="ic-studio" viewBox="0 0 24 24">
+        <path d="M3 10v4m4.5-9v14M12 2v20m4.5-15v10M21 10v4" />
+      </symbol>
+      <symbol id="ic-api" viewBox="0 0 24 24"><path d="m6 7-5 5 5 5m12-10 5 5-5 5M14 4l-4 16" /></symbol>
+      <symbol id="ic-mcp" viewBox="0 0 24 24">
+        <path
+          d="m4 13 9-9a4 4 0 0 1 6 5.4M7 16l7.5-7.5a4 4 0 0 1 6 5.5l-7 7m-4.4-9.1-4.6 4.6a3.2 3.2 0 0 0 4.5 4.6l8-8"
+        />
+      </symbol>
+      <symbol id="ic-text" viewBox="0 0 24 24"><path d="M4 5h16M4 10h11M4 15h16M4 20h8" /></symbol>
+      <symbol id="ic-save" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M4 16v4h16v-4" /></symbol>
+      <symbol id="ic-chip" viewBox="0 0 24 24">
+        <rect x="5" y="5" width="14" height="14" rx="3" />
+        <path d="M9 2v3m6-3v3m7 4h-3m3 6h-3M9 19v3m6-3v3M5 9H2m3 6H2" />
+        <rect x="9" y="9" width="6" height="6" rx="1" />
+      </symbol>
+    </svg>
+    <header>
+      <div class="nav wrap">
+        <a class="brand" href="/">
+          <img src="/static/logo.svg" alt="" width="36" height="36" />
+          Scisaga Transcribe
+          <small>2.0</small>
+        </a>
+        <nav aria-label="主导航">
+          <a href="/">
+            <svg><use href="#ic-studio" /></svg>
+            转写台
+          </a>
+          <a href="/docs/api">
+            <svg><use href="#ic-api" /></svg>
+            API 文档
+          </a>
+          <a href="/docs/mcp">
+            <svg><use href="#ic-mcp" /></svg>
+            MCP 接入
+          </a>
+        </nav>
+        <a href="/health" id="health" target="_blank" rel="noopener">
+          <i></i>
+          <span>连接中</span>
+        </a>
+      </div>
+    </header>
+    {{body}}
+    <footer class="wrap">
+      <span>Scisaga Transcribe 2.0</span>
+      <div>
+        <a href="/docs/api">API 文档</a>
+        <a href="/docs/mcp">MCP 接入</a>
+        <a href="https://github.com/Scisaga/transcribe" target="_blank" rel="noopener">GitHub ↗</a>
+      </div>
+    </footer>
+  </body>
+</html>

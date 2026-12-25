@@ -1,25 +1,14 @@
-FROM pytorch/pytorch:2.2.2-cuda12.1-cudnn8-runtime
+ARG RUNTIME_IMAGE=python:3.12.12-slim-bookworm
+FROM ${RUNTIME_IMAGE} AS runtime
 ARG PIP_INDEX_URL=https://pypi.org/simple
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg curl && rm -rf /var/lib/apt/lists/*
-
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HF_HOME=/models HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=6
 WORKDIR /app
-COPY requirements.txt /app/requirements.txt
-RUN --mount=type=cache,target=/root/.cache/pip \
-    for i in 1 2 3; do \
-      pip install --index-url "${PIP_INDEX_URL}" --retries 10 --timeout 120 -r /app/requirements.txt && exit 0; \
-      echo "pip install failed (${i}/3), retrying..."; \
-      sleep $((i * 5)); \
-    done; \
-    exit 1
-
-COPY app.py /app/app.py
-COPY mcp_server.py /app/mcp_server.py
-COPY transcription_service.py /app/transcription_service.py
-COPY text_normalize.py /app/text_normalize.py
-COPY server.py /app/server.py
+COPY requirements*.txt ./
+RUN python -m pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" --retries 5 --timeout 120 -r requirements.txt \
+    && python -m pip check
+FROM runtime
+COPY *.py ./
 COPY prompts /app/prompts
 COPY static /app/static
 EXPOSE 12301
-CMD ["python", "-u", "server.py"]
+CMD ["python", "server.py"]

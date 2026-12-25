@@ -9,3 +9,6 @@ img/
 test_*.py
 README.md
 LICENSE
+
+.ruff_cache/
+test.m4a

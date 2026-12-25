@@ -13,7 +13,8 @@ def main() -> None:
     _apply_proxy_env()
     print("[startup] Starting HTTP server; ASR preload runs in the app background task when enabled.")
 
-    uvicorn.run(app, host=host, port=port)
+    # The MCP network boundary uses the socket peer. Never trust forwarded IP headers.
+    uvicorn.run(app, host=host, port=port, proxy_headers=False)
 
 
 if __name__ == "__main__":

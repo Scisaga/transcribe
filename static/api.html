@@ -1,0 +1,279 @@
+<script defer src="/static/docs.js?v=2.0.0"></script>
+<main class="wrap guide">
+  <aside aria-label="API 目录">
+    <strong>API 文档</strong>
+    <a href="#start">快速开始</a>
+    <a href="#transcribe">单文件转写</a>
+    <a href="#timing">时间戳与字幕</a>
+    <a href="#align">文稿对齐</a>
+    <a href="#batch">批量转写</a>
+    <a href="#status">服务状态与错误</a>
+    <a href="#admin">模型重载</a>
+    <div class="related">
+      <a href="/docs" target="_blank" rel="noopener">Swagger 调试 ↗</a>
+      <a href="/openapi.json" target="_blank" rel="noopener">OpenAPI 规范 ↗</a>
+      <a href="/docs/mcp">MCP 接入</a>
+    </div>
+  </aside>
+  <article>
+    <section id="start">
+      <h1>API 文档</h1>
+      <p>
+        上传音频或视频，获取文本、时间戳或字幕。转写接口兼容 OpenAI 的文件上传方式。以下示例使用当前服务地址。
+      </p>
+      <div class="endpoint">
+        <span>服务地址</span>
+        <code data-origin></code>
+      </div>
+      <h2>快速开始</h2>
+      <p>
+        把文件命名为
+        <code>sample.wav</code>
+        放在当前目录。用 curl 或安装了 requests 的 Python 发送一次请求。
+      </p>
+      <div class="switch" role="group" aria-label="示例语言">
+        <button data-sample="curl" aria-pressed="true">curl</button>
+        <button data-sample="python" aria-pressed="false">Python</button>
+      </div>
+      <figure id="curl">
+        <figcaption>终端</figcaption>
+        <pre><code>curl -fsS "<span data-origin></span>/v1/audio/transcriptions" \
+  -F "file=@sample.wav" \
+  -F "language=zh"</code></pre>
+      </figure>
+      <figure id="python" hidden>
+        <figcaption>Python · requests</figcaption>
+        <pre><code>import requests
+
+with open("sample.wav", "rb") as audio:
+    response = requests.post(
+        "<span data-origin></span>/v1/audio/transcriptions",
+        files={"file": audio},
+        data={"language": "zh"},
+        timeout=600,
+    )
+response.raise_for_status()
+print(response.json()["text"])</code></pre>
+      </figure>
+      <figure>
+        <figcaption>示例响应</figcaption>
+        <pre><code>{"text": "下午三点开会。", "language": "Chinese"}</code></pre>
+      </figure>
+    </section>
+    <section id="transcribe">
+      <h2>单文件转写</h2>
+      <div class="endpoint">
+        <b>POST</b>
+        <code>/v1/audio/transcriptions</code>
+      </div>
+      <p>
+        用
+        <code>multipart/form-data</code>
+        发送文件和参数。让客户端生成 multipart 边界。服务端读取第一个音轨。
+      </p>
+      <dl>
+        <dt>
+          file
+          <em>必填</em>
+        </dt>
+        <dd>一个文件的二进制内容。支持 WAV、M4A、MP3、FLAC、MP4 等 FFmpeg 可解码的格式。</dd>
+        <dt>language</dt>
+        <dd>
+          默认为
+          <code>auto</code>
+          。可指定
+          <code>zh</code>
+          、
+          <code>en</code>
+          、ar、de、el、es、fr、it、ja、ko、nl、pl、pt 或 vi。自动模式按输出文字估计语言，短句或混合语种可能返回
+          null 或误判。
+        </dd>
+        <dt>transcript_mode</dt>
+        <dd>
+          默认
+          <code>verbatim</code>
+          保留口头语与重复。选择
+          <code>clean</code>
+          可减少口头语，措辞可能改变。
+        </dd>
+        <dt>response_format</dt>
+        <dd>
+          默认
+          <code>json</code>
+          返回 text 和 language。
+          <code>text</code>
+          返回纯文本，
+          <code>verbose_json</code>
+          增加时长和语言来源，
+          <code>srt</code>
+          与
+          <code>vtt</code>
+          返回字幕文件内容。
+        </dd>
+        <dt>timestamp_granularities[]</dt>
+        <dd>
+          用
+          <code>verbose_json</code>
+          请求
+          <code>sentence</code>
+          或
+          <code>word</code>
+          ，可重复传。兼容无方括号的字段名，
+          <code>segment</code>
+          等同于 sentence。
+        </dd>
+        <dt>prompt</dt>
+        <dd>
+          转写后校正拼写。用逗号分隔专名或写成
+          <code>原词=&gt;替换词</code>
+          ，最多 128 项、4096 字符。此参数不参与模型解码。响应头
+          <code>X-Transcribe-Prompt-Mode</code>
+          为 glossary。
+        </dd>
+        <dt>transcript</dt>
+        <dd>
+          提交完整原稿时直接对齐。请同时指定 verbose_json、srt 或 vtt，省略 prompt 和 clean 模式。也可直接用
+          <a href="#align">文稿对齐接口</a>
+          。
+        </dd>
+        <dt>model / temperature</dt>
+        <dd>模型由服务端固定。兼容客户端提交的 model 和数值 temperature，两者都不会改变推理结果。</dd>
+      </dl>
+    </section>
+    <section id="timing">
+      <h2>时间戳与字幕</h2>
+      <p>需要时间戳时，显式选择粒度。起止时间以秒为单位，从音频开头算起。</p>
+      <figure>
+        <figcaption>同时获取句和词</figcaption>
+        <pre><code>curl -fsS "<span data-origin></span>/v1/audio/transcriptions" \
+  -F "file=@sample.wav" -F "language=zh" \
+  -F "response_format=verbose_json" \
+  -F "timestamp_granularities[]=sentence" \
+  -F "timestamp_granularities[]=word"</code></pre>
+      </figure>
+      <figure>
+        <figcaption>字段示例</figcaption>
+        <pre><code>{
+  "text": "你好。",
+  "language": "Chinese",
+  "language_source": "request",
+  "duration": 1.2,
+  "sentences": [
+    {"id": 0, "text": "你好。", "start": 0.1, "end": 1.0}
+  ],
+  "words": [
+    {"word": "你", "start": 0.1, "end": 0.5},
+    {"word": "好", "start": 0.5, "end": 1.0}
+  ]
+}</code></pre>
+      </figure>
+      <p>
+        词级时间对应模型原文，中文可能按字或子词拆分。开启数字或术语校正后，若正文变化，词级结果会附上
+        <code>raw_text</code>
+        。自动模式下
+        <code>language_source</code>
+        为
+        <code>text_estimate</code>
+        。
+      </p>
+      <figure>
+        <figcaption>生成 SRT 文件</figcaption>
+        <pre><code>curl -fsS "<span data-origin></span>/v1/audio/transcriptions" \
+  -F "file=@sample.wav" -F "response_format=srt" \
+  -o sample.srt</code></pre>
+      </figure>
+      <p>
+        字幕自动按句对齐。需要 WebVTT 时，将格式和文件扩展名都改为
+        <code>vtt</code>
+        。对齐不完整时不生成字幕，改用 verbose_json 查看
+        <code>alignment_warnings</code>
+        和缺失的时间。
+      </p>
+    </section>
+    <section id="align">
+      <h2>文稿对齐</h2>
+      <div class="endpoint">
+        <b>POST</b>
+        <code>/v1/audio/alignments</code>
+      </div>
+      <p>
+        提供
+        <code>file</code>
+        和对应的
+        <code>transcript</code>
+        全文。保留文稿中的原字、标点和数字，默认返回按句和词对齐的 verbose_json。也可指定
+        language、时间粒度或字幕格式。
+      </p>
+      <figure>
+        <figcaption>从 UTF-8 文本读取原稿</figcaption>
+        <pre><code>curl -fsS "<span data-origin></span>/v1/audio/alignments" \
+  -F "file=@sample.wav" -F "language=zh" \
+  -F "transcript=&lt;sample.txt"</code></pre>
+      </figure>
+      <p>请使用与录音内容和顺序对应的文稿。删改过的文稿即使得到时间戳，也可能与原声错位。</p>
+    </section>
+    <section id="batch">
+      <h2>批量转写</h2>
+      <div class="endpoint">
+        <b>POST</b>
+        <code>/v1/audio/transcriptions/batch</code>
+      </div>
+      <p>
+        重复
+        <code>files</code>
+        字段上传多个文件，共用语言、模式、术语和时间粒度。支持 json 或 verbose_json。服务按顺序逐个处理。
+      </p>
+      <figure>
+        <figcaption>一次上传两个文件</figcaption>
+        <pre><code>curl -fsS "<span data-origin></span>/v1/audio/transcriptions/batch" \
+  -F "files=@sample.wav" -F "files=@meeting.mp4" \
+  -F "transcript_mode=clean"</code></pre>
+      </figure>
+      <p>
+        逐项检查
+        <code>results</code>
+        。每项含 index 和 filename，成功时有 result，失败时有 status 和 error。部分失败时整个请求仍可返回 HTTP
+        200。
+      </p>
+    </section>
+    <section id="status">
+      <h2>服务状态与错误</h2>
+      <div class="endpoint">
+        <b>GET</b>
+        <code>/health</code>
+      </div>
+      <p>
+        在
+        <a href="/health" target="_blank" rel="noopener">健康检查</a>
+        中确认
+        <code>backend_ready</code>
+        为 true。可同时查看当前模型、语言、排队数和最近一次加载错误。
+      </p>
+      <dl>
+        <dt>400 / 422</dt>
+        <dd>检查 detail 中的文件、参数组合或字幕对齐提示。缺少必填字段也会返回 422。</dd>
+        <dt>500</dt>
+        <dd>推理失败。记录文件格式和错误详情，检查服务日志。</dd>
+        <dt>503</dt>
+        <dd>后端未就绪、队列已满或排队超时。检查健康状态后延迟重试。</dd>
+        <dt>507</dt>
+        <dd>显存不足。减少并发，或由管理员调低 MAX_BATCH 后重启。</dd>
+      </dl>
+    </section>
+    <section id="admin">
+      <h2>模型重载</h2>
+      <div class="endpoint">
+        <b>POST</b>
+        <code>/admin/reload</code>
+      </div>
+      <p>
+        管理员用
+        <code>X-Admin-Token</code>
+        请求头发送 JSON 对象
+        <code>{}</code>
+        重载当前模型。可选 revision 指定同一模型的版本。请在空闲时执行。未配置 ADMIN_TOKEN 或令牌不匹配会返回
+        401。
+      </p>
+    </section>
+  </article>
+</main>
